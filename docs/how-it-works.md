@@ -359,6 +359,22 @@ A run, only when Claude is closed:
    them. Start Claude on your usual account after a merge.
 5. Write both keys and the `META` record in one batch, reopen the database and check the values
    read back; if anything is wrong, put the backup back. Keep the last five backups.
+   - Right before the database is opened in place, ask once more whether Claude runs (a
+     `claude.exe` that cannot be inspected counts as running), and take and release our own lock
+     on its `LOCK` file. If either says someone else may have it, stop without opening it: the
+     database was not touched, so nothing is put back and the copy is thrown away (it would only
+     push real backups out of the five). Opening uses no info log, so Claude's `LOG` is never
+     renamed or truncated.
+   - The backup is put back only after this run opened the database itself and tried its write,
+     and only while Claude is still closed and the lock can be taken again. Its files are copied in
+     beside the database first, then renamed into place with `CURRENT` (which names the manifest)
+     last; logs the backup lacks are removed before that rename, and a backup without `CURRENT`
+     is refused.
+   - When the database could not be put back, or an open failed in a way that may have changed
+     it, the copy from before the run is kept as `groups/leveldb-unrestored-<time>` (the last ten;
+     the rotation of ordinary backups never removes them) and the error says where. A run that was
+     cut short leaves its copies behind: the next run (not a dry run) removes the read copy and
+     keeps the backup as `leveldb-backup-<time>-interrupted`.
 6. Splice the merged value into the config file's mirror key as raw text (a walk from the document
    root, so a look-alike key elsewhere is never touched; every other byte, including a byte order
    mark, stays), after copying the file.

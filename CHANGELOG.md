@@ -29,6 +29,27 @@ Songkeys, kept as written (so they say "CC Same"); Claude Companion forks from 0
 - Community files: a Code of Conduct (Contributor Covenant 2.1), a security policy, contributing
   and support guides, issue forms for bugs and ideas, and a pull request checklist.
 
+### Fixed
+
+- **Sidebar group sync never touches a database Claude holds.** If Claude started between the
+  check and the moment Local Storage was opened, the open failed on Claude's lock and the run "put
+  the backup back" anyway, deleting the files of the live database under a running Claude. Now
+  Claude is asked about again right before the open (a `claude.exe` that cannot be inspected
+  counts as running), the database's `LOCK` is checked with our own lock first, and the backup is
+  put back only after this run opened the database and tried its write, while Claude is still
+  closed, by copying the files in beside it and renaming them into place (`CURRENT` last).
+- **The copy from before a failed group write is kept.** When the backup could not be put back,
+  the error said it was kept, but the run deleted it. It now stays as
+  `groups/leveldb-unrestored-<time>` (the last ten), and what an interrupted run left behind is
+  cleared or kept on the next run.
+- Group sync opens Local Storage without an info log, so Claude's own `LOG` is no longer renamed
+  to `LOG.old` and restarted by every run that writes.
+- Group sync defers when Claude may be running (on Windows, a `claude.exe` it may not inspect
+  counts), checks again once it has waited for its lock, and does not keep the copy of a run
+  turned away before it opened anything, so deferrals cannot push real backups out of the five.
+- On Windows, a Claude from the `AnthropicPBC.Claude` Store package is recognised as Claude
+  Desktop when checking whether it runs.
+
 ### Changed
 
 - **Plan use shows as soon as Claude writes it.** While the window is open, the app watches Claude's

@@ -55,7 +55,7 @@ impl Drop for Lock {
     }
 }
 
-mod os_lock {
+pub(crate) mod os_lock {
     use std::fs::File;
     use std::io;
 

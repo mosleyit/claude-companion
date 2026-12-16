@@ -14,7 +14,8 @@
 //!   run then is *deferred*, never reported as done.
 //! - Backup first: the database is copied before it is opened for a write, the config file before
 //!   it is spliced. Nothing is opened in place until the merge says something has to change, and a
-//!   write that does not read back correctly is rolled back from the backup.
+//!   write that does not read back correctly is rolled back from the backup, but only while this
+//!   run holds the database's lock: a database it could not open is never touched.
 //! - Three-way merge against the last result (the base): a group the base never held is an
 //!   addition; a group is a deletion only when a scope lacks it *after* that scope was last seen
 //!   in step with its account's server row. A deleted id is remembered and never comes back.
@@ -33,7 +34,7 @@ use crate::fsx;
 use crate::model::Surface;
 use crate::scan;
 use anyhow::{anyhow, bail, Context as _, Result};
-use rusty_leveldb::{LdbIterator, Options, WriteBatch, DB};
+use rusty_leveldb::{LdbIterator, Options, StatusCode, WriteBatch, DB};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -52,6 +53,9 @@ const SYNC_PENDING_KEY: &str = "ccd-sync-pending:ccd/dframe-store";
 const SESSION_MARKER_KEY: &str = "rq-cache-confirmed-session-marker";
 const LOGOUT_SUFFIX: &str = "-logout-at";
 const LEVELDB_BACKUPS_KEPT: usize = 5;
+/// Copies of a database a failed write may have changed: kept for a person to look at, but not
+/// without end.
+const LEVELDB_UNRESTORED_KEPT: usize = 10;
 const CONFIG_BACKUPS_KEPT: usize = 5;
 /// Microseconds between 1601-01-01 (the Windows epoch Chromium counts from) and 1970-01-01.
 const WINDOWS_EPOCH_OFFSET_US: u64 = 11_644_473_600_000_000;
@@ -653,8 +657,15 @@ impl Origin {
     }
 }
 
+/// How every database is opened: never created, and with no info log. The crate would otherwise
+/// rename `LOG` to `LOG.old` and start a new `LOG` before it even takes the lock.
 fn options() -> Options {
-    Options { create_if_missing: false, ..Options::default() }
+    let sink = rusty_leveldb::infolog::Logger(Box::new(std::io::sink()));
+    Options {
+        create_if_missing: false,
+        log: Some(std::rc::Rc::new(std::cell::RefCell::new(sink))),
+        ..Options::default()
+    }
 }
 
 fn read_origin(db: &mut DB, origin: &str) -> Result<Origin> {
@@ -681,11 +692,11 @@ fn open_db(dir: &Path) -> Result<DB> {
     DB::open(dir, options()).map_err(|e| anyhow!("cannot open Local Storage at {}: {e}", dir.display()))
 }
 
-/// Copy a database directory without its lock file.
+/// Copy a database directory without its lock file and without what a cut-short restore staged.
 fn copy_db_dir(src: &Path, dest: &Path) -> Result<()> {
     fs::create_dir_all(dest)?;
     for e in fs::read_dir(src)?.flatten() {
-        if e.file_name() == "LOCK" || !e.path().is_file() {
+        if e.file_name() == "LOCK" || is_staged(&e.file_name()) || !e.path().is_file() {
             continue;
         }
         fs::copy(e.path(), dest.join(e.file_name()))?;
@@ -693,14 +704,88 @@ fn copy_db_dir(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Put a backup copy back over a database directory.
+/// Where [`restore_db_dir`] stages a file before it swaps it in: inside the database folder, so the
+/// rename stays on one volume. LevelDB ignores names it does not know.
+const RESTORE_PREFIX: &str = "claude-companion-restore-";
+
+fn is_staged(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with(RESTORE_PREFIX)
+}
+
+/// Put a backup copy back over a database directory. The caller holds the database's lock.
+///
+/// A backup without `CURRENT` is no database, and is refused. What an earlier, cut-short restore
+/// staged goes first. Every file is copied in beside the database, so a failed copy changes
+/// nothing; then the copies are renamed into place, logs the backup lacks are deleted (they would
+/// replay the write being undone), `CURRENT` (which names the manifest to use) is renamed last,
+/// and the rest of what the backup lacks goes.
 fn restore_db_dir(backup: &Path, dir: &Path) -> Result<()> {
+    if !backup.join("CURRENT").is_file() {
+        bail!("the backup at {} has no CURRENT file; it is not put back", backup.display());
+    }
     for e in fs::read_dir(dir)?.flatten() {
-        if e.file_name() != "LOCK" && e.path().is_file() {
+        if is_staged(&e.file_name()) && e.path().is_file() {
             fs::remove_file(e.path())?;
         }
     }
-    copy_db_dir(backup, dir)
+    let mut names: Vec<std::ffi::OsString> = fs::read_dir(backup)?
+        .flatten()
+        .filter(|e| e.file_name() != "LOCK" && !is_staged(&e.file_name()) && e.path().is_file())
+        .map(|e| e.file_name())
+        .collect();
+    names.sort_by_key(|n| n == "CURRENT");
+    let staged = |n: &std::ffi::OsStr| {
+        let mut s = std::ffi::OsString::from(RESTORE_PREFIX);
+        s.push(n);
+        dir.join(s)
+    };
+    let copied = names.iter().try_for_each(|n| fs::copy(backup.join(n), staged(n)).map(|_| ()));
+    if let Err(e) = copied {
+        for n in &names {
+            let _ = fs::remove_file(staged(n));
+        }
+        return Err(anyhow!("cannot copy the backup in: {e}"));
+    }
+    let (current, rest) = names.split_last().expect("CURRENT is there");
+    for n in rest {
+        fs::rename(staged(n), dir.join(n))?;
+    }
+    for e in fs::read_dir(dir)?.flatten() {
+        let name = e.file_name();
+        if name.to_string_lossy().ends_with(".log") && !names.contains(&name) && e.path().is_file() {
+            fs::remove_file(e.path())?;
+        }
+    }
+    fs::rename(staged(current), dir.join(current))?;
+    for e in fs::read_dir(dir)?.flatten() {
+        let name = e.file_name();
+        if name != "LOCK" && !names.contains(&name) && e.path().is_file() {
+            fs::remove_file(e.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// An exclusive hold on the lock file of the database in `dir`, the lock LevelDB takes (and
+/// Chromium, on Windows): `None` while someone else holds it.
+fn hold_db_lock(dir: &Path) -> Result<Option<fs::File>> {
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("LOCK"))?;
+    Ok(crate::apply::os_lock::try_lock(&file)?.then_some(file))
+}
+
+/// Whether nobody holds the lock of the database in `dir`, asked with our own lock call before the
+/// database is opened in place: the crate's open touches files before it locks, and does not tell
+/// a lock another process holds on Windows from any other error. A lock that cannot be checked
+/// counts as held.
+fn db_unlocked(dir: &Path) -> std::result::Result<(), String> {
+    match hold_db_lock(dir) {
+        Ok(Some(file)) => {
+            crate::apply::os_lock::unlock(&file);
+            Ok(())
+        }
+        Ok(None) => Err("Local Storage is in use (has Claude started?)".into()),
+        Err(e) => Err(format!("cannot check the lock of Local Storage ({e:#})")),
+    }
 }
 
 fn json_of(origin: &Origin, name: &str) -> Option<Value> {
@@ -814,6 +899,12 @@ fn account(scope: &str) -> &str {
 /// Merge the sidebar groups of `scopes` (`account/org` keys). Claude must be closed; the caller
 /// decides that (see [`sync`]).
 pub fn run(target: &Target, scopes: &[String], dry_run: bool) -> Result<Report> {
+    run_guarded(target, scopes, dry_run, &|| true)
+}
+
+/// [`run`], asking `closed` once more right before Local Storage is opened in place (and before a
+/// backup is put back): whether Claude is surely closed.
+pub fn run_guarded(target: &Target, scopes: &[String], dry_run: bool, closed: &dyn Fn() -> bool) -> Result<Report> {
     if scopes.len() < 2 {
         return Ok(Report::new(Status::Off, "fewer than two accounts take part, so there is nothing to equalize"));
     }
@@ -882,31 +973,27 @@ pub fn run(target: &Target, scopes: &[String], dry_run: bool) -> Result<Report> 
         return Ok(report);
     };
 
-    let mut kept_backup = false;
-    if !dry_run {
-        let written = (|| -> Result<()> {
-            if plan.db_write {
-                write_db(&target.leveldb, &plan.ops, &backup_tmp)?;
-                report.status = Status::Updated;
-                kept_backup = true;
+    if !dry_run && plan.db_write {
+        if let Err((left, e)) = write_db(&target.leveldb, &plan.ops, &backup_tmp, closed) {
+            // Nothing was opened, so nothing changed: the copy is not worth a place among the
+            // backups (a pass that keeps being turned away would push the real ones out).
+            if left == Left::Untouched {
+                cleanup(&backup_tmp);
+                return Err(e);
             }
-            fsx::atomic_write(&base_path, &serde_json::to_vec_pretty(&plan.base_out)?, None, false)?;
-            Ok(())
-        })();
-        if let Err(e) = written {
-            cleanup(&backup_tmp);
-            return Err(e);
+            // Otherwise the copy from before the failure stays.
+            return Err(match keep_failed_backup(&target.state, &backup_tmp, left) {
+                Ok(kept) => {
+                    e.context(format!("a copy of Local Storage from before this run is kept at {}", kept.display()))
+                }
+                Err(k) => e.context(format!(
+                    "a copy of Local Storage from before this run is at {} (it could not be renamed: {k})",
+                    backup_tmp.display()
+                )),
+            });
         }
-    }
-    if kept_backup {
-        let name = format!("leveldb-backup-{}", stamp());
-        let mut dest = target.state.join(&name);
-        for i in 2.. {
-            if !dest.exists() {
-                break;
-            }
-            dest = target.state.join(format!("{name}-{i}"));
-        }
+        report.status = Status::Updated;
+        let dest = unique_dir(&target.state, &format!("leveldb-backup-{}", stamp()));
         match fs::rename(&backup_tmp, &dest) {
             Ok(()) => {
                 rotate(&target.state, "leveldb-backup-", LEVELDB_BACKUPS_KEPT);
@@ -916,6 +1003,9 @@ pub fn run(target: &Target, scopes: &[String], dry_run: bool) -> Result<Report> 
         }
     } else {
         cleanup(&backup_tmp);
+    }
+    if !dry_run {
+        fsx::atomic_write(&base_path, &serde_json::to_vec_pretty(&plan.base_out)?, None, false)?;
     }
     // The config mirror follows what Local Storage now holds.
     if let Some(config) = &target.config {
@@ -1163,11 +1253,50 @@ fn analyse(
     Ok(Analysis { report, plan: Some(Plan { ops, db_write, base_out, mirror: Value::Object(mirror) }) })
 }
 
-/// Put `ops` into the database in `dir` and check they read back; on any failure put the backup
-/// back so the app finds the database as it left it.
-fn write_db(dir: &Path, ops: &[(Vec<u8>, Vec<u8>)], backup: &Path) -> Result<()> {
-    let attempt = || -> Result<()> {
-        let mut db = open_db(dir)?;
+/// How a failed [`write_db`] left the database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Left {
+    /// Not opened, so not changed: someone else holds it, or Claude started.
+    Untouched,
+    /// Written, then put back from the backup.
+    PutBack,
+    /// It may hold some or all of the write: the backup could not, or must not, be put back.
+    Unknown,
+}
+
+/// Put `ops` into the database in `dir` and check they read back. `closed` says whether Claude
+/// is surely closed, asked right before the database is opened in place and before a backup is
+/// put back.
+///
+/// The backup is put back only after this run opened the database (holding its lock) and tried a
+/// write, and only while it can take the lock again: a database it could not open is someone
+/// else's, Claude's above all, and is left alone.
+fn write_db(
+    dir: &Path,
+    ops: &[(Vec<u8>, Vec<u8>)],
+    backup: &Path,
+    closed: &dyn Fn() -> bool,
+) -> std::result::Result<(), (Left, anyhow::Error)> {
+    if !closed() {
+        return Err((Left::Untouched, anyhow!("Claude started; Local Storage was not opened")));
+    }
+    if let Err(why) = db_unlocked(dir) {
+        return Err((Left::Untouched, anyhow!("{why}; nothing was written")));
+    }
+    let db = match DB::open(dir, options()) {
+        Ok(db) => db,
+        Err(e) if matches!(e.code, StatusCode::LockError | StatusCode::AlreadyExists) => {
+            return Err((
+                Left::Untouched,
+                anyhow!("Local Storage is in use (has Claude started?); nothing was written"),
+            ))
+        }
+        // Opening may have recovered (written) part of the database before it failed, so it is
+        // neither known to be untouched nor ours to put back.
+        Err(e) => return Err((Left::Unknown, anyhow!("cannot open Local Storage at {}: {e}", dir.display()))),
+    };
+    let attempt = move || -> Result<()> {
+        let mut db = db;
         let mut batch = WriteBatch::default();
         for (k, v) in ops {
             batch.put(k, v);
@@ -1176,6 +1305,7 @@ fn write_db(dir: &Path, ops: &[(Vec<u8>, Vec<u8>)], backup: &Path) -> Result<()>
         db.flush().map_err(|e| anyhow!("cannot flush Local Storage: {e}"))?;
         db.close().map_err(|e| anyhow!("cannot close Local Storage: {e}"))?;
         drop(db);
+        db_unlocked(dir).map_err(|why| anyhow!("{why}; what was written was not read back"))?;
         let mut db = open_db(dir)?;
         for (k, v) in ops {
             if db.get(k).as_deref() != Some(v.as_slice()) {
@@ -1185,16 +1315,71 @@ fn write_db(dir: &Path, ops: &[(Vec<u8>, Vec<u8>)], backup: &Path) -> Result<()>
         let _ = db.close();
         Ok(())
     };
-    match attempt() {
-        Ok(()) => Ok(()),
-        Err(e) => match restore_db_dir(backup, dir) {
-            Ok(()) => Err(e.context("Local Storage was put back as it was")),
-            Err(r) => {
-                Err(e
-                    .context(format!("and the backup could not be restored ({r}); it is kept at {}", backup.display())))
-            }
-        },
+    let Err(e) = attempt() else { return Ok(()) };
+    let put_back = || -> Result<()> {
+        if !closed() {
+            bail!("Claude started");
+        }
+        let Some(_lock) = hold_db_lock(dir).ok().flatten() else { bail!("Local Storage is in use") };
+        restore_db_dir(backup, dir)
+    };
+    match put_back() {
+        Ok(()) => Err((Left::PutBack, e.context("Local Storage was put back as it was"))),
+        Err(r) => Err((Left::Unknown, e.context(format!("and Local Storage was not put back ({r:#})")))),
     }
+}
+
+/// Keep the backup of a run whose write failed, under a name the backup rotation never removes
+/// when the database may hold part of the write (else among the backups that rotate).
+fn keep_failed_backup(state: &Path, backup: &Path, left: Left) -> std::io::Result<PathBuf> {
+    let (prefix, keep) = if left == Left::Unknown {
+        ("leveldb-unrestored-", LEVELDB_UNRESTORED_KEPT)
+    } else {
+        ("leveldb-backup-", LEVELDB_BACKUPS_KEPT)
+    };
+    let dest = unique_dir(state, &format!("{prefix}{}", stamp()));
+    fs::rename(backup, &dest)?;
+    rotate(state, prefix, keep);
+    Ok(dest)
+}
+
+fn unique_dir(state: &Path, name: &str) -> PathBuf {
+    let mut dest = state.join(name);
+    for i in 2.. {
+        if !dest.exists() {
+            break;
+        }
+        dest = state.join(format!("{name}-{i}"));
+    }
+    dest
+}
+
+/// Deal with what a run cut short (a crash, a forced quit) left in `state`: its read copy goes,
+/// its backup joins the rotating backups, as it may be the only copy from before that run's write.
+/// Only for a caller that holds the sync lock, so no run that is still going owns them. A dry run
+/// leaves them as they are.
+fn clear_interrupted(state: &Path, dry_run: bool, warnings: &mut Vec<String>) {
+    if dry_run {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(state) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name.strip_suffix(".tmp") else { continue };
+        if !e.path().is_dir() {
+            continue;
+        }
+        if stem.starts_with("leveldb-read-") {
+            let _ = fs::remove_dir_all(e.path());
+        } else if let Some(rest) = stem.strip_prefix("leveldb-backup-") {
+            let dest = unique_dir(state, &format!("leveldb-backup-{rest}-interrupted"));
+            match fs::rename(e.path(), &dest) {
+                Ok(()) => warnings.push(format!("an interrupted run left a backup; kept at {}", dest.display())),
+                Err(err) => warnings.push(format!("cannot keep the backup an interrupted run left at {name}: {err}")),
+            }
+        }
+    }
+    rotate(state, "leveldb-backup-", LEVELDB_BACKUPS_KEPT);
 }
 
 /// Every list that takes part in sync, as `account/org` scope keys.
@@ -1228,15 +1413,26 @@ pub fn fingerprint(ctx: &Ctx) -> u64 {
     h.finish()
 }
 
-/// Run if `ctx` allows: Claude closed, and the lock ours.
+/// Run if `ctx` allows: Claude closed, and the lock ours. The same strict test as right before
+/// Local Storage is opened: a Claude that cannot be told apart from a running one counts as
+/// running, so a pass is not started only to be turned away at the end.
 pub fn sync(ctx: &Ctx, dry_run: bool) -> Result<Report> {
     let target = Target::of(ctx);
-    if desktop::detect(ctx).running {
-        return Ok(Report::new(Status::Deferred, "Claude is running; groups are merged when it is closed"));
+    let deferred = || Report::new(Status::Deferred, "Claude is running; groups are merged when it is closed");
+    if desktop::may_be_running(ctx) {
+        return Ok(deferred());
     }
     let scopes = scopes_of(ctx);
     let _lock = crate::apply::Lock::acquire(ctx, std::time::Duration::from_secs(30))?;
-    let report = run(&target, &scopes, dry_run)?;
+    // Waiting for the lock can take a while; Claude may have started meanwhile.
+    if desktop::may_be_running(ctx) {
+        return Ok(deferred());
+    }
+    let mut cleared = Vec::new();
+    clear_interrupted(&target.state, dry_run, &mut cleared);
+    // Asked again right before Local Storage is opened in place.
+    let mut report = run_guarded(&target, &scopes, dry_run, &|| !desktop::may_be_running(ctx))?;
+    report.warnings.splice(0..0, cleared);
     for w in &report.warnings {
         ctx.log(format!("warning: groups: {w}"));
     }
@@ -1618,8 +1814,211 @@ mod tests {
         let before = fx.store_scope("a/o");
         fx.write(&[("a/o", entry(&[("zzz", "other")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
         assert_ne!(fx.store_scope("a/o"), before);
+        // A log the backup lacks would replay what is being undone: it goes too.
+        fs::write(fx.target.leveldb.join("999999.log"), b"").unwrap();
         restore_db_dir(&backup, &fx.target.leveldb).unwrap();
         assert_eq!(fx.store_scope("a/o"), before);
+        let backup_files: BTreeMap<String, Vec<u8>> = fs::read_dir(&backup)
+            .unwrap()
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+            .collect();
+        assert_eq!(fx.files(), backup_files, "exactly the backup's files, nothing staged left over");
+    }
+
+    /// A backup that is no database is never put back; what a cut-short restore staged is cleared
+    /// and never copied into a backup.
+    #[test]
+    fn a_restore_needs_a_whole_backup_and_clears_what_was_staged() {
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "x")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let dir = &fx.target.leveldb;
+        let empty = fx.target.state.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let files = fx.files();
+        let err = restore_db_dir(&empty, dir).unwrap_err();
+        assert!(format!("{err:#}").contains("CURRENT"), "{err:#}");
+        assert_eq!(fx.files(), files, "the database stays as it was");
+
+        let stale = dir.join(format!("{RESTORE_PREFIX}000005.ldb"));
+        fs::write(&stale, b"stale").unwrap();
+        let backup = fx.target.state.join("backup");
+        copy_db_dir(dir, &backup).unwrap();
+        assert!(!backup.join(format!("{RESTORE_PREFIX}000005.ldb")).exists(), "not copied into a backup");
+        restore_db_dir(&backup, dir).unwrap();
+        assert!(!stale.exists());
+        assert_eq!(ids(&fx.store_scope("a/o")), ["g1"]);
+    }
+
+    fn key_of(name: &str) -> Vec<u8> {
+        [map_key_prefix(ORIGIN), encode_string(name)].concat()
+    }
+
+    /// Claude starts between the check and the open, and holds the database (its lock) and writes
+    /// to it: the run fails without touching it, and its copy from before (of a database it never
+    /// changed) is not kept among the backups.
+    #[test]
+    fn a_database_someone_else_holds_is_never_put_back() {
+        let scopes = names(&["a/o", "b/o"]);
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "Work")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let claude = std::cell::RefCell::new(DB::open(&fx.target.leveldb, Options::default()).unwrap());
+        let claude_writes = || {
+            claude.borrow_mut().put(&key_of("written-by-claude"), &encode_string("yes")).unwrap();
+            claude.borrow_mut().flush().unwrap();
+            true // the check said closed: the race
+        };
+        let err = run_guarded(&fx.target, &scopes, false, &claude_writes).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("nothing was written"), "{msg}");
+        claude.into_inner().close().unwrap();
+        let o = fx.read();
+        assert_eq!(o.text("written-by-claude").as_deref(), Some("yes"), "Claude's write survives");
+        assert!(fx.store_scope("b/o")["groups"].as_array().unwrap().is_empty(), "ours never landed");
+        let state: Vec<String> =
+            fs::read_dir(&fx.target.state).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into()).collect();
+        assert!(state.iter().all(|n| !n.starts_with("leveldb-")), "no copy rotates real backups out: {state:?}");
+        assert!(!fx.target.state.join("groups-base.json").exists(), "no base for a merge that did not land");
+    }
+
+    /// A lock someone else holds is seen with our own lock call before the database is opened, so
+    /// not one of its files changes: not `LOG` (the crate renames it on open), not `LOCK`.
+    #[test]
+    fn a_held_lock_is_seen_before_anything_is_opened() {
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "x")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let dir = &fx.target.leveldb;
+        fs::write(dir.join("LOCK"), b"held").unwrap();
+        let all = || -> BTreeMap<String, Vec<u8>> {
+            fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+                .collect()
+        };
+        assert!(all().contains_key("LOG"));
+        let held = hold_db_lock(dir).unwrap().expect("free");
+        let other = fs::OpenOptions::new().read(true).write(true).open(dir.join("LOCK")).unwrap();
+        // Our check takes the lock through another handle, as another process would.
+        assert!(!crate::apply::os_lock::try_lock(&other).unwrap(), "held");
+        let before = all();
+        let backup = fx.target.state.join("backup");
+        copy_db_dir(dir, &backup).unwrap();
+        let ops = vec![(key_of("k"), encode_string("1"))];
+        let (left, err) = write_db(dir, &ops, &backup, &|| true).unwrap_err();
+        assert_eq!(left, Left::Untouched, "{err:#}");
+        assert!(format!("{err:#}").contains("in use"), "{err:#}");
+        assert_eq!(all(), before, "not one file of the database changed");
+        drop(held);
+    }
+
+    /// A run opens Local Storage without an info log, so Desktop's `LOG` stays as it was.
+    #[test]
+    fn a_run_leaves_the_info_log_alone() {
+        let scopes = names(&["a/o", "b/o"]);
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "Work")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let log = fs::read(fx.target.leveldb.join("LOG")).unwrap();
+        let old = fs::read(fx.target.leveldb.join("LOG.old")).ok();
+        let report = run(&fx.target, &scopes, false).unwrap();
+        assert_eq!(report.status, Status::Updated, "{report:?}");
+        assert_eq!(fs::read(fx.target.leveldb.join("LOG")).unwrap(), log);
+        assert_eq!(fs::read(fx.target.leveldb.join("LOG.old")).ok(), old);
+    }
+
+    /// A write that does not read back is put back, but only while the lock can be taken again
+    /// and Claude is still closed; otherwise the database is left as it is, and the copy from
+    /// before is kept under a name no rotation removes.
+    #[test]
+    fn a_failed_write_is_put_back_only_while_it_is_ours() {
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "x")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let backup = fx.target.state.join("backup");
+        copy_db_dir(&fx.target.leveldb, &backup).unwrap();
+        // The same key twice: the first value cannot read back.
+        let ops = vec![(key_of("k"), encode_string("1")), (key_of("k"), encode_string("2"))];
+        let (left, err) = write_db(&fx.target.leveldb, &ops, &backup, &|| true).unwrap_err();
+        assert_eq!(left, Left::PutBack, "{err:#}");
+        assert_eq!(fx.read().text("k"), None, "put back");
+
+        // Claude starts after the write: hands off.
+        let calls = std::cell::Cell::new(0);
+        let closed_once = || {
+            calls.set(calls.get() + 1);
+            calls.get() == 1
+        };
+        let (left, err) = write_db(&fx.target.leveldb, &ops, &backup, &closed_once).unwrap_err();
+        assert_eq!(left, Left::Unknown, "{err:#}");
+        assert!(format!("{err:#}").contains("not put back"), "{err:#}");
+        assert_eq!(fx.read().text("k").as_deref(), Some("2"), "left as it is");
+
+        for i in 0..LEVELDB_BACKUPS_KEPT + 2 {
+            fs::create_dir_all(fx.target.state.join(format!("leveldb-backup-20000101-00000{i}"))).unwrap();
+        }
+        for i in 0..LEVELDB_UNRESTORED_KEPT + 2 {
+            fs::create_dir_all(fx.target.state.join(format!("leveldb-unrestored-20000101-0000{i:02}"))).unwrap();
+        }
+        let kept = keep_failed_backup(&fx.target.state, &backup, Left::Unknown).unwrap();
+        assert!(kept.file_name().unwrap().to_string_lossy().starts_with("leveldb-unrestored-"));
+        rotate(&fx.target.state, "leveldb-backup-", LEVELDB_BACKUPS_KEPT);
+        assert!(kept.is_dir() && !backup.exists());
+        let unrestored = fs::read_dir(&fx.target.state)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("leveldb-unrestored-"))
+            .count();
+        assert_eq!(unrestored, LEVELDB_UNRESTORED_KEPT, "the oldest go");
+    }
+
+    /// Never opened in place when the last check says Claude runs.
+    #[test]
+    fn the_last_check_before_opening_counts() {
+        let scopes = names(&["a/o", "b/o"]);
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "Work")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let files = fx.files();
+        let err = run_guarded(&fx.target, &scopes, false, &|| false).unwrap_err();
+        assert!(format!("{err:#}").contains("Claude started"), "{err:#}");
+        assert_eq!(fx.files(), files);
+    }
+
+    const A: &str = "aaaaaaaa-0000-4000-8000-000000000001/0a0a0a0a-0000-4000-8000-000000000001";
+    const B: &str = "bbbbbbbb-0000-4000-8000-000000000002/0b0b0b0b-0000-4000-8000-000000000002";
+
+    /// A Desktop data folder (Local Storage at the fixture root) with two linked accounts, and a
+    /// context with Claude closed whose every path stays inside the temp folder.
+    fn sync_fixture() -> (Fixture, Ctx) {
+        let fx = Fixture::new(&[(A, entry(&[("g1", "Work")], &[])), (B, entry(&[], &[]))], &[], A);
+        let root = fx._root.path();
+        for scope in [A, B] {
+            fs::create_dir_all(root.join("claude-code-sessions").join(scope)).unwrap();
+        }
+        let mut paths = Paths::new(root.to_path_buf(), root.join("companion-state"));
+        paths.desktop_logs = root.join("logs");
+        paths.projects = vec![root.join("projects")];
+        paths.claude_settings = root.join("claude-settings.json");
+        paths.managed_settings = root.join("managed-settings");
+        paths.claude_json = root.join("claude.json");
+        let fake = FakeDesktop { running: Some(false), active: None };
+        let ctx = Ctx::new(paths, Config::default(), fake, LogSink::Silent);
+        assert_eq!(scopes_of(&ctx), [A, B]);
+        (fx, ctx)
+    }
+
+    #[test]
+    fn leftovers_of_an_interrupted_run_are_cleared() {
+        let (fx, ctx) = sync_fixture();
+        let state = ctx.paths.state_dir.join("groups");
+        let read = state.join("leveldb-read-20261216-101010-42.tmp");
+        let backup = state.join("leveldb-backup-20261216-101010-42.tmp");
+        for d in [&read, &backup] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+        }
+        // A dry run leaves them be.
+        let report = sync(&ctx, true).unwrap();
+        assert_eq!(report.status, Status::WouldUpdate, "{report:?}");
+        assert!(read.exists() && backup.exists());
+        let report = sync(&ctx, false).unwrap();
+        assert_eq!(report.status, Status::Updated, "{report:?}");
+        assert!(!read.exists() && !backup.exists());
+        assert!(state.join("leveldb-backup-20261216-101010-42-interrupted").join("CURRENT").is_file());
+        assert!(report.warnings.iter().any(|w| w.contains("interrupted")), "{:?}", report.warnings);
+        assert_eq!(ids(&fx.store_scope(B)), ["g1"]);
     }
 
     #[test]
