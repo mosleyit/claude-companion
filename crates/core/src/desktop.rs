@@ -109,6 +109,15 @@ pub fn is_running(ctx: &Ctx) -> bool {
     process::desktop_running().unwrap_or(true)
 }
 
+/// [`is_running`] for opening Desktop's own databases: a Claude process that cannot be inspected
+/// (on Windows, a `claude.exe` this user may not query) counts as running too.
+pub fn may_be_running(ctx: &Ctx) -> bool {
+    if let Some(r) = ctx.fake.running {
+        return r;
+    }
+    process::desktop_maybe_running().unwrap_or(true)
+}
+
 /// Why Claude could not be made ready for a change to its sign-in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotReady {
@@ -655,15 +664,34 @@ mod process {
 
     /// Whether `path` (lower case, backslashes) is the Claude Desktop program rather than the
     /// Claude Code CLI, which is also called claude.exe. Desktop lives in
-    /// `...\AnthropicClaude\app-<version>\` (the installer's build) or in a Store package.
+    /// `...\AnthropicClaude\app-<version>\` (the installer's build) or in a Store package of
+    /// either family [`crate::paths::is_claude_package`] accepts (`Claude_…`, `AnthropicPBC.Claude_…`).
     #[cfg(any(windows, test))]
     pub(super) fn is_desktop_exe(path: &str) -> bool {
-        path.contains("anthropicclaude") || path.contains("\\windowsapps\\claude") || path.contains("\\app-")
+        path.contains("anthropicclaude")
+            || path.contains("\\windowsapps\\claude")
+            || path.contains("\\windowsapps\\anthropicpbc.claude")
+            || path.contains("\\app-")
+    }
+
+    /// Whether a `claude.exe` counts as Desktop, by its path (lower case; `None` when it cannot be
+    /// read, as for a process this user may not query). With `strict`, one that cannot be read
+    /// counts, as it may be Desktop.
+    #[cfg(any(windows, test))]
+    pub(super) fn counts_as_desktop(path: Option<&str>, strict: bool) -> bool {
+        path.map_or(strict, is_desktop_exe)
     }
 
     /// Claude Desktop's processes as (pid, parent pid).
     #[cfg(windows)]
     fn processes() -> Option<Vec<(u32, u32)>> {
+        processes_of(false)
+    }
+
+    /// Claude Desktop's processes as (pid, parent pid); with `strict`, also every `claude.exe`
+    /// whose path cannot be read.
+    #[cfg(windows)]
+    fn processes_of(strict: bool) -> Option<Vec<(u32, u32)>> {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -686,16 +714,17 @@ mod process {
                 let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
                 if exe.eq_ignore_ascii_case("claude.exe") {
                     let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+                    let mut path = None;
                     if !handle.is_null() {
                         let mut buf = [0u16; 1024];
                         let mut size = buf.len() as u32;
                         if QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) != 0 {
-                            let path = String::from_utf16_lossy(&buf[..size as usize]).to_lowercase();
-                            if is_desktop_exe(&path) {
-                                found.push((entry.th32ProcessID, entry.th32ParentProcessID));
-                            }
+                            path = Some(String::from_utf16_lossy(&buf[..size as usize]).to_lowercase());
                         }
                         CloseHandle(handle);
+                    }
+                    if counts_as_desktop(path.as_deref(), strict) {
+                        found.push((entry.th32ProcessID, entry.th32ParentProcessID));
                     }
                 }
                 ok = Process32NextW(snap, &mut entry) != 0;
@@ -708,6 +737,11 @@ mod process {
     #[cfg(windows)]
     pub fn desktop_running() -> Option<bool> {
         processes().map(|found| !found.is_empty())
+    }
+
+    #[cfg(windows)]
+    pub fn desktop_maybe_running() -> Option<bool> {
+        processes_of(true).map(|found| !found.is_empty())
     }
 
     /// Closing Claude's window leaves it running in the tray, and nothing from outside quits it
@@ -813,6 +847,12 @@ mod process {
         None
     }
 
+    /// Elsewhere every Claude process the table shows is inspected already.
+    #[cfg(not(windows))]
+    pub fn desktop_maybe_running() -> Option<bool> {
+        desktop_running()
+    }
+
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     pub fn ask_to_quit() {}
 
@@ -845,6 +885,22 @@ mod tests {
         ));
         assert!(!process::is_desktop_exe(r"c:\users\a\.local\bin\claude.exe"));
         assert!(!process::is_desktop_exe(r"c:\users\a\appdata\roaming\npm\claude.exe"));
+        // The other Store family `paths::is_claude_package` accepts.
+        assert!(process::is_desktop_exe(
+            r"c:\program files\windowsapps\anthropicpbc.claude_1.0.0.0_x64__pzs8sxrjxfjjc\app\claude.exe"
+        ));
+    }
+
+    /// Before Desktop's own databases are opened, a `claude.exe` whose path cannot be read (one
+    /// this user may not query) counts as Desktop; for everything else it does not.
+    #[test]
+    fn a_claude_that_cannot_be_inspected_counts_only_for_the_strict_test() {
+        assert!(process::counts_as_desktop(None, true));
+        assert!(!process::counts_as_desktop(None, false));
+        let cli = r"c:\users\a\.local\bin\claude.exe";
+        assert!(!process::counts_as_desktop(Some(cli), true));
+        let app = r"c:\users\a\appdata\local\anthropicclaude\app-1.2.3\claude.exe";
+        assert!(process::counts_as_desktop(Some(app), false));
     }
 
     #[test]
