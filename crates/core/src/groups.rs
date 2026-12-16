@@ -766,17 +766,36 @@ fn restore_db_dir(backup: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// An exclusive hold on the lock file of the database in `dir`, the lock LevelDB takes (and
-/// Chromium, on Windows): `None` while someone else holds it.
+/// An exclusive hold on the lock file of the database in `dir`: `None` while someone else holds
+/// it. On Windows our lock is the one Chromium takes (`LockFileEx` and `LockFile` exclude each
+/// other), so it is a real hold. On Linux and macOS ours is `flock` (as is the crate's own), while
+/// Chromium locks `LOCK` with `fcntl`, which `flock` does not see: there a record lock held
+/// elsewhere is asked about as well, which tells only about that moment.
 fn hold_db_lock(dir: &Path) -> Result<Option<fs::File>> {
     let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("LOCK"))?;
-    Ok(crate::apply::os_lock::try_lock(&file)?.then_some(file))
+    if !crate::apply::os_lock::try_lock(&file)? {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    match crate::apply::os_lock::record_locked_elsewhere(&file) {
+        Ok(false) => {}
+        Ok(true) => {
+            crate::apply::os_lock::unlock(&file);
+            return Ok(None);
+        }
+        Err(e) => {
+            crate::apply::os_lock::unlock(&file);
+            return Err(e.into());
+        }
+    }
+    Ok(Some(file))
 }
 
-/// Whether nobody holds the lock of the database in `dir`, asked with our own lock call before the
-/// database is opened in place: the crate's open touches files before it locks, and does not tell
-/// a lock another process holds on Windows from any other error. A lock that cannot be checked
-/// counts as held.
+/// Whether nobody holds the lock of the database in `dir` ([`hold_db_lock`]), asked before the
+/// database is opened in place: the crate's open touches files before it locks, does not tell a
+/// lock another process holds on Windows from any other error, and on Linux and macOS takes a
+/// `flock` that does not see Chromium's `fcntl` lock at all. A lock that cannot be checked counts
+/// as held.
 fn db_unlocked(dir: &Path) -> std::result::Result<(), String> {
     match hold_db_lock(dir) {
         Ok(Some(file)) => {
@@ -1907,6 +1926,72 @@ mod tests {
         assert!(format!("{err:#}").contains("in use"), "{err:#}");
         assert_eq!(all(), before, "not one file of the database changed");
         drop(held);
+    }
+
+    /// Not a test on its own: holds a POSIX record lock on the file named in
+    /// `COMPANION_TEST_HOLD_RECORD_LOCK`, as Chromium's LevelDB locks `LOCK` on Linux and macOS,
+    /// until its standard input closes. `a_record_lock_held_elsewhere_is_seen` runs it in a
+    /// process of its own, since such a lock is not reported to the process that holds it.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "run by a_record_lock_held_elsewhere_is_seen"]
+    fn hold_a_record_lock() {
+        use std::io::Read as _;
+        use std::os::unix::io::AsRawFd;
+        let Some(path) = std::env::var_os("COMPANION_TEST_HOLD_RECORD_LOCK") else { return };
+        let file = fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        assert_eq!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) }, 0, "lock");
+        println!("\nRECORD-LOCK-HELD");
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+    }
+
+    /// On Linux and macOS, Chromium locks `LOCK` with `fcntl`, which `flock` does not see. Played
+    /// by another process holding such a lock: the database is not opened, and not one of its
+    /// files changes.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_lock_held_elsewhere_is_seen() {
+        use std::io::BufRead as _;
+        use std::process::{Command, Stdio};
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "x")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let dir = &fx.target.leveldb;
+        fs::write(dir.join("LOCK"), b"").unwrap();
+        let all = || -> BTreeMap<String, Vec<u8>> {
+            fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+                .collect()
+        };
+        assert!(hold_db_lock(dir).unwrap().is_some(), "free so far");
+        let mut claude = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "groups::tests::hold_a_record_lock", "--ignored", "--nocapture", "--test-threads=1"])
+            .env("COMPANION_TEST_HOLD_RECORD_LOCK", dir.join("LOCK"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(claude.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("RECORD-LOCK-HELD") {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "the lock holder stopped");
+        }
+        let before = all();
+        assert!(hold_db_lock(dir).unwrap().is_none(), "held elsewhere");
+        let backup = fx.target.state.join("backup");
+        copy_db_dir(dir, &backup).unwrap();
+        let ops = vec![(key_of("k"), encode_string("1"))];
+        let (left, err) = write_db(dir, &ops, &backup, &|| true).unwrap_err();
+        assert_eq!(left, Left::Untouched, "{err:#}");
+        assert!(format!("{err:#}").contains("in use"), "{err:#}");
+        assert_eq!(all(), before, "not one file of the database changed");
+        drop(claude.stdin.take());
+        assert!(claude.wait().unwrap().success());
+        assert!(hold_db_lock(dir).unwrap().is_some(), "free again");
     }
 
     /// A run opens Local Storage without an info log, so Desktop's `LOG` stays as it was.

@@ -35,9 +35,12 @@ Songkeys, kept as written (so they say "CC Same"); Claude Companion forks from 0
   check and the moment Local Storage was opened, the open failed on Claude's lock and the run "put
   the backup back" anyway, deleting the files of the live database under a running Claude. Now
   Claude is asked about again right before the open (a `claude.exe` that cannot be inspected
-  counts as running), the database's `LOCK` is checked with our own lock first, and the backup is
-  put back only after this run opened the database and tried its write, while Claude is still
-  closed, by copying the files in beside it and renaming them into place (`CURRENT` last).
+  counts as running), the database's `LOCK` is checked first, and the backup is put back only
+  after this run opened the database and tried its write, while Claude is still closed, by copying
+  the files in beside it and renaming them into place (`CURRENT` last). On Windows that check takes
+  the same kind of lock Claude takes; on Linux and macOS, where Claude locks `LOCK` with `fcntl`
+  and our lock (like the LevelDB crate's) is `flock`, it also asks whether anyone holds an `fcntl`
+  lock on it.
 - **The copy from before a failed group write is kept.** When the backup could not be put back,
   the error said it was kept, but the run deleted it. It now stays as
   `groups/leveldb-unrestored-<time>` (the last ten), and what an interrupted run left behind is
@@ -45,8 +48,9 @@ Songkeys, kept as written (so they say "CC Same"); Claude Companion forks from 0
 - Group sync opens Local Storage without an info log, so Claude's own `LOG` is no longer renamed
   to `LOG.old` and restarted by every run that writes.
 - Group sync defers when Claude may be running (on Windows, a `claude.exe` it may not inspect
-  counts), checks again once it has waited for its lock, and does not keep the copy of a run
-  turned away before it opened anything, so deferrals cannot push real backups out of the five.
+  counts, so on a shared or remote desktop host another user's Claude holds group sync off too),
+  checks again once it has waited for its lock, and does not keep the copy of a run turned away
+  before it opened anything, so deferrals cannot push real backups out of the five.
 - On Windows, a Claude from the `AnthropicPBC.Claude` Store package is recognised as Claude
   Desktop when checking whether it runs.
 

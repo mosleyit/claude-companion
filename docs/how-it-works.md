@@ -360,11 +360,14 @@ A run, only when Claude is closed:
 5. Write both keys and the `META` record in one batch, reopen the database and check the values
    read back; if anything is wrong, put the backup back. Keep the last five backups.
    - Right before the database is opened in place, ask once more whether Claude runs (a
-     `claude.exe` that cannot be inspected counts as running), and take and release our own lock
-     on its `LOCK` file. If either says someone else may have it, stop without opening it: the
-     database was not touched, so nothing is put back and the copy is thrown away (it would only
-     push real backups out of the five). Opening uses no info log, so Claude's `LOG` is never
-     renamed or truncated.
+     `claude.exe` that cannot be inspected counts as running, another user's on a shared host
+     too), and take and release our own lock on its `LOCK` file. On Windows that is the kind of
+     lock Claude takes. On Linux and macOS ours is `flock` (as is the LevelDB crate's), which does
+     not see the `fcntl` lock Claude takes there, so it is also asked whether anyone holds an
+     `fcntl` lock on `LOCK`. If any of this says someone else may have it, stop without opening
+     it: the database was not touched, so nothing is put back and the copy is thrown away (it
+     would only push real backups out of the five). Opening uses no info log, so Claude's `LOG` is
+     never renamed or truncated.
    - The backup is put back only after this run opened the database itself and tried its write,
      and only while Claude is still closed and the lock can be taken again. Its files are copied in
      beside the database first, then renamed into place with `CURRENT` (which names the manifest)
