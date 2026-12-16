@@ -1909,7 +1909,18 @@ mod tests {
             fs::read_dir(dir)
                 .unwrap()
                 .flatten()
-                .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+                .map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    // On Windows a held `LOCK` cannot be read: its size and time tell instead.
+                    let body = match name.as_str() {
+                        "LOCK" => {
+                            let meta = e.metadata().unwrap();
+                            format!("{:?}", (meta.len(), meta.modified().unwrap())).into_bytes()
+                        }
+                        _ => fs::read(e.path()).unwrap(),
+                    };
+                    (name, body)
+                })
                 .collect()
         };
         assert!(all().contains_key("LOG"));
